@@ -390,8 +390,10 @@ class ScraperService:
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(
                 headless=False,
+                devtools=True,
                 proxy=browser_proxy,
                 args=[
+                    '--auto-open-devtools-for-tabs',
                     '--disable-blink-features=AutomationControlled',
                     '--disable-dev-shm-usage',
                     '--no-sandbox',
@@ -457,69 +459,37 @@ class ScraperService:
                         search_url=search_url,
                     )
             
-            # Extract job links
-                        # Extract job links - берем только из основного блока вакансий
-            # На GoWork основной блок имеет класс .g-job-item
-                        # Extract job links
-            listing_selector = ".g-job-item a[href*='/oferta/']"
-            
+            # ========== СБОР ССЫЛОК ==========
             try:
-                hrefs = await page.eval_on_selector_all(listing_selector, "els => els.map(e => e.href)")
+                all_links = await page.eval_on_selector_all(
+                    "a[href*='/oferta'], a[href*='/oferta-zewnetrzna']", 
+                    "els => els.map(e => e.href)"
+                )
+                
+                # Фильтруем только Варшаву (внешние ссылки тоже имеют warszawa в конце)
+                warsaw_links = [h for h in all_links if 'warszawa' in h.lower()]
+                
+                # Убираем дубликаты
+                warsaw_links = list(dict.fromkeys(warsaw_links))
+                
                 self.logger.info("=" * 60)
-                self.logger.info("ALL_HREFS_FOUND", total=len(hrefs))
-                
-                # Выводим КАЖДУЮ ссылку по отдельности
-                for i, href in enumerate(hrefs, 1):
-                    self.logger.info(f"HREF_{i:02d}", url=href)
-                
-                # Фильтруем только Варшаву
-                warsaw_hrefs = [h for h in hrefs if 'warszawa' in h.lower()]
-                self.logger.info("WARSAW_ONLY", count=len(warsaw_hrefs))
-                for i, href in enumerate(warsaw_hrefs, 1):
-                    self.logger.info(f"WARSAW_HREF_{i:02d}", url=href)
-                
-                hrefs = warsaw_hrefs  # Используем только варшавские
+                self.logger.info("FOUND_LINKS", total=len(all_links), warsaw=len(warsaw_links))
+                for i, link in enumerate(warsaw_links, 1):
+                    self.logger.info(f"JOB_{i:02d}", url=link)
                 self.logger.info("=" * 60)
+                
+                hrefs = warsaw_links
                 
             except Exception as exc:
                 self.logger.warning("listing_selector_extract_failed", error=self._exc_text(exc))
                 hrefs = []
-            
-            # Fallback selectors
-            fallback_selectors = [
-                "a[href*='/oferta/praca/']",
-                "a[href*='/oferta/']",
-                "a[href*='/job/']",
-                "a[href*='/praca/']",
-                "a[href]",
-            ]
+            # ========== КОНЕЦ СБОРА ССЫЛОК ==========
             
             jobs = self._extract_listing_links(hrefs, max_results=max_results, site_domain=domain)
             self.logger.info("JOBS_EXTRACTED", count=len(jobs), from_hrefs=len(hrefs))
             
-            if not jobs:
-                for fallback_selector in fallback_selectors:
-                    if fallback_selector == listing_selector:
-                        continue
-                    try:
-                        fallback_hrefs = await page.eval_on_selector_all(fallback_selector, "els => els.map(e => e.href)")
-                        self.logger.info("FALLBACK_ATTEMPT", selector=fallback_selector, count=len(fallback_hrefs))
-                        fallback_jobs = self._extract_listing_links(fallback_hrefs, max_results=max_results, site_domain=domain)
-                        if fallback_jobs:
-                            self.logger.warning(
-                                "listing_selector_fallback_used",
-                                original_selector=listing_selector,
-                                fallback_selector=fallback_selector,
-                                extracted=len(fallback_jobs),
-                                search_url=search_url,
-                            )
-                            jobs = fallback_jobs
-                            break
-                    except Exception:
-                        continue
-            
             self.logger.info("FINAL_JOBS_COUNT", count=len(jobs), max_results=max_results)
-            for i, job in enumerate(jobs[:5]):
+            for i, job in enumerate(jobs[:11]):
                 self.logger.info(f"FINAL_JOB_{i+1}", url=job.get("url"))
             
             await browser.close()
@@ -531,8 +501,10 @@ class ScraperService:
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(
                 headless=False,
+                devtools=True,
                 proxy=browser_proxy,
                 args=[
+                    '--auto-open-devtools-for-tabs',
                     '--disable-blink-features=AutomationControlled',
                     '--disable-dev-shm-usage',
                     '--no-sandbox',
@@ -620,15 +592,18 @@ class ScraperService:
             return False
 
         path = parsed.path.lower()
+        
+        # Блокируем только очевидные не-вакансии
         blocked_tokens = [
-            "/konto", "/konto/", "/pomoc", "/help", "/o-nas", "/privacy",
-            "/polityka", "/regulamin", "/faq", "/kontakt", "/message", "/obserwowane",
+            "/konto", "/pomoc", "/o-nas", "/privacy",
+            "/polityka", "/regulamin", "/faq", "/kontakt",
         ]
         if any(token in path for token in blocked_tokens):
             return False
 
-        if "olx.pl" in domain:
-            return "/oferta/praca/" in path or path.startswith("/oferta/")
+        # Для GoWork - проверяем наличие /oferta/ ИЛИ /oferta-zewnetrzna/
+        if "gowork.pl" in domain:
+            return "/oferta/" in path or "/oferta-zewnetrzna" in path
 
         return "/oferta/" in path or "/job/" in path or "/praca/" in path
 
@@ -874,8 +849,10 @@ class ScraperService:
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
                     headless=False,
+                    devtools=True,
                     proxy={"server": proxy} if proxy else None,
                     args=[
+                        '--auto-open-devtools-for-tabs',
                         '--disable-blink-features=AutomationControlled',
                         '--disable-dev-shm-usage',
                         '--no-sandbox',
@@ -916,6 +893,8 @@ class ScraperService:
                         user_data=user_data,
                         logger=self.logger,
                         exc_text=self._exc_text,
+                        captcha_service=captcha_service,
+                        stop_on_captcha=stop_on_captcha,
                     )
                     if specialized_result is not None:
                         await browser.close()

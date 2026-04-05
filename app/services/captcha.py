@@ -15,6 +15,7 @@ class CaptchaService:
     def __init__(self) -> None:
         self.nopecha_key = os.getenv("NOPECHA_API_KEY", settings.nopecha_api_key or "")
         self.azcaptcha_key = os.getenv("AZCAPTCHA_API_KEY", settings.azcaptcha_api_key or "")
+        self.twocaptcha_key = os.getenv("TWOCAPTCHA_API_KEY", "")
         self.timeout = int(os.getenv("CAPTCHA_TIMEOUT_SEC", str(settings.captcha_timeout_sec)))
         self.logger = LoggerService("auto_apply.captcha")
 
@@ -100,7 +101,15 @@ class CaptchaService:
         token = await self._try_nopecha(site_key, page_url)
         if token:
             return token
-        return await self._try_azcaptcha(site_key, page_url)
+        token = await self._try_azcaptcha(site_key, page_url)
+        if token:
+            return token
+        return await self._try_twocaptcha(site_key, page_url)
+
+    async def solve_recaptcha_v3(self, site_key: str, page_url: str, action: str = "submit") -> str | None:
+        """Solve reCAPTCHA v3 (invisible) token"""
+        self.logger.info("solving_recaptcha_v3", sitekey=site_key, action=action)
+        return await self._try_twocaptcha_v3(site_key, page_url, action)
 
     async def _try_nopecha(self, site_key: str, page_url: str) -> str | None:
         if not self.nopecha_key:
@@ -166,6 +175,139 @@ class CaptchaService:
                 return None
         except Exception as exc:
             self.logger.warning("azcaptcha_failed", error=str(exc))
+            return None
+
+    async def _try_twocaptcha(self, site_key: str, page_url: str) -> str | None:
+        """Solve reCAPTCHA v2 using 2Captcha"""
+        if not self.twocaptcha_key:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                # Submit captcha
+                submit_resp = await client.post(
+                    "http://2captcha.com/api/upload",
+                    data={
+                        "key": self.twocaptcha_key,
+                        "method": "userrecaptcha",
+                        "googlekey": site_key,
+                        "pageurl": page_url,
+                    },
+                )
+                submit_resp.raise_for_status()
+                response_text = submit_resp.text
+                
+                if "ERROR" in response_text:
+                    self.logger.warning("twocaptcha_submit_error", response=response_text)
+                    return None
+                
+                # Extract captcha ID
+                captcha_id = response_text.split("|")[1] if "|" in response_text else None
+                if not captcha_id:
+                    self.logger.warning("twocaptcha_no_captcha_id", response=response_text)
+                    return None
+                
+                # Poll for result
+                for attempt in range(60):  # Poll for up to 5 minutes
+                    await asyncio.sleep(5)
+                    
+                    result_resp = await client.get(
+                        "http://2captcha.com/api/res",
+                        params={
+                            "key": self.twocaptcha_key,
+                            "action": "get",
+                            "captchaid": captcha_id,
+                            "json": 1,
+                        },
+                    )
+                    result_resp.raise_for_status()
+                    result_data = result_resp.json()
+                    
+                    if result_data.get("status") == 0:
+                        # Not ready yet
+                        continue
+                    elif result_data.get("status") == 1:
+                        # Success
+                        token = result_data.get("request")
+                        self.logger.info("twocaptcha_solved", captcha_id=captcha_id)
+                        return token
+                    else:
+                        # Error
+                        self.logger.warning("twocaptcha_error", result=result_data)
+                        return None
+                
+                self.logger.warning("twocaptcha_timeout", captcha_id=captcha_id)
+                return None
+                
+        except Exception as exc:
+            self.logger.warning("twocaptcha_failed", error=str(exc))
+            return None
+
+    async def _try_twocaptcha_v3(self, site_key: str, page_url: str, action: str = "submit") -> str | None:
+        """Solve reCAPTCHA v3 (invisible) using 2Captcha"""
+        if not self.twocaptcha_key:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                # Submit captcha with recaptchaV3 method
+                submit_resp = await client.post(
+                    "http://2captcha.com/api/upload",
+                    data={
+                        "key": self.twocaptcha_key,
+                        "method": "userrecaptcha",
+                        "googlekey": site_key,
+                        "pageurl": page_url,
+                        "version": "v3",
+                        "action": action,
+                        "min_score": "0.3",
+                    },
+                )
+                submit_resp.raise_for_status()
+                response_text = submit_resp.text
+                
+                if "ERROR" in response_text:
+                    self.logger.warning("twocaptcha_v3_submit_error", response=response_text)
+                    return None
+                
+                # Extract captcha ID
+                captcha_id = response_text.split("|")[1] if "|" in response_text else None
+                if not captcha_id:
+                    self.logger.warning("twocaptcha_v3_no_captcha_id", response=response_text)
+                    return None
+                
+                # Poll for result
+                for attempt in range(60):  # Poll for up to 5 minutes
+                    await asyncio.sleep(5)
+                    
+                    result_resp = await client.get(
+                        "http://2captcha.com/api/res",
+                        params={
+                            "key": self.twocaptcha_key,
+                            "action": "get",
+                            "captchaid": captcha_id,
+                            "json": 1,
+                        },
+                    )
+                    result_resp.raise_for_status()
+                    result_data = result_resp.json()
+                    
+                    if result_data.get("status") == 0:
+                        # Not ready yet
+                        continue
+                    elif result_data.get("status") == 1:
+                        # Success
+                        token = result_data.get("request")
+                        self.logger.info("twocaptcha_v3_solved", captcha_id=captcha_id)
+                        return token
+                    else:
+                        # Error
+                        self.logger.warning("twocaptcha_v3_error", result=result_data)
+                        return None
+                
+                self.logger.warning("twocaptcha_v3_timeout", captcha_id=captcha_id)
+                return None
+                
+        except Exception as exc:
+            self.logger.warning("twocaptcha_v3_failed", error=str(exc))
             return None
 
     async def detect_and_solve(self, page: Any, page_url: str) -> bool:

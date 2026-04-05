@@ -1,7 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import random
+import re
+import os
+import httpx
+from urllib.parse import urlparse
 from pathlib import Path
 from typing import Any
+
+try:
+    from playwright_recaptcha import recaptchav3
+except Exception:
+    recaptchav3 = None
 
 from app.sites.base import BaseSiteService
 
@@ -40,8 +51,8 @@ class GoWorkSiteService(BaseSiteService):
 
     def search_listing_template(self) -> dict[str, Any] | None:
         return {
-        # Берем только ссылки из основного блока вакансий .g-job-item
-        "listing_link_selector": ".g-job-item a[href*='/oferta/']",
+        # Находим ВСЕ ссылки на вакансии (и внутренние, и внешние)
+        "listing_link_selector": "a[href*='/oferta'], a[href*='/oferta-zewnetrzna']",
         "next_page_selector": "a[rel='next'], button:has-text('Następna'), button:has-text('Więcej')",
     }
 
@@ -139,6 +150,98 @@ class GoWorkSiteService(BaseSiteService):
             pass
         
         return False
+
+    async def _solve_recaptcha_via_anticaptcha(
+        self,
+        sitekey: str,
+        pageurl: str,
+        logger: Any,
+        action: str = "form",
+        min_score: float = 0.3,
+    ) -> str | None:
+        """
+        Solve reCAPTCHA v3 using Anti-Captcha API
+        Документация: https://anti-captcha.com/ru/apion
+        """
+        api_key = os.getenv("ANTICAPTCHA_API_KEY")
+        if not api_key:
+            logger.warning("ANTICAPTCHA_API_KEY_NOT_SET")
+            return None
+
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                # Step 1: Создаем задачу
+                logger.info(
+                    "ANTICAPTCHA_CREATING_TASK",
+                    sitekey=sitekey,
+                    action=action,
+                    min_score=min_score,
+                    pageurl=pageurl,
+                )
+
+                response = await client.post(
+                    "https://api.anti-captcha.com/createTask",
+                    json={
+                        "clientKey": api_key,
+                        "task": {
+                            "type": "RecaptchaV3TaskProxyless",
+                            "websiteURL": pageurl,
+                            "websiteKey": sitekey,
+                            "pageAction": "form",
+                            "minScore": min_score,
+                            "isEnterprise": False,  # GoWork использует обычную, не Enterprise
+                        },
+                    },
+                )
+
+                result = response.json()
+                logger.info("ANTICAPTCHA_CREATE_RESPONSE", response=result)
+
+                if result.get("errorId") != 0:
+                    logger.warning(
+                        "ANTICAPTCHA_ERROR",
+                        error_code=result.get("errorCode"),
+                        error_description=result.get("errorDescription"),
+                    )
+                    return None
+
+                task_id = result.get("taskId")
+                logger.info("ANTICAPTCHA_TASK_CREATED", task_id=task_id)
+
+                # Step 2: Ждем результат (макс 60 секунд)
+                for attempt in range(30):
+                    await asyncio.sleep(2)
+
+                    response = await client.post(
+                        "https://api.anti-captcha.com/getTaskResult",
+                        json={"clientKey": api_key, "taskId": task_id},
+                    )
+                    result = response.json()
+
+                    if result.get("status") == "ready":
+                        token = result.get("solution", {}).get("gRecaptchaResponse")
+                        if token:
+                            logger.info(
+                                "ANTICAPTCHA_SOLVED",
+                                token_length=len(token),
+                                cost=result.get("cost"),
+                                solve_count=result.get("solveCount"),
+                                attempts=attempt + 1,
+                            )
+                            return token
+
+                    if result.get("errorId") != 0:
+                        logger.warning(
+                            "ANTICAPTCHA_TASK_ERROR", error=result.get("errorDescription")
+                        )
+                        return None
+
+                logger.warning("ANTICAPTCHA_TIMEOUT", task_id=task_id)
+                return None
+
+        except Exception as e:
+            logger.error("ANTICAPTCHA_EXCEPTION", error=str(e))
+            return None
 
     async def _handle_all_modals(self, page: Any, logger: Any) -> None:
         """Handle all modals that might appear on GoWork"""
@@ -256,6 +359,354 @@ class GoWorkSiteService(BaseSiteService):
             
         except Exception as e:
             logger.error("DEBUG_FAILED", error=str(e))
+
+    async def random_delay(self, page: Any, min_ms: int = 800, max_ms: int = 2500) -> None:
+        await page.wait_for_timeout(random.randint(min_ms, max_ms))
+
+    async def human_move_to(self, page: Any, selector: str) -> bool:
+        try:
+            locator = page.locator(selector).first
+            if await locator.count() == 0 or not await locator.is_visible():
+                return False
+            box = await locator.bounding_box()
+            if not box:
+                return False
+
+            target_x = box["x"] + (box["width"] / 2)
+            target_y = box["y"] + (box["height"] / 2)
+            start_x = max(1, int(target_x + random.randint(-220, 220)))
+            start_y = max(1, int(target_y + random.randint(-180, 180)))
+            await page.mouse.move(start_x, start_y)
+
+            steps = random.randint(18, 34)
+            ctrl_x = (start_x + target_x) / 2 + random.randint(-80, 80)
+            ctrl_y = (start_y + target_y) / 2 + random.randint(-60, 60)
+
+            for step in range(1, steps + 1):
+                t = step / steps
+                x = (1 - t) * (1 - t) * start_x + 2 * (1 - t) * t * ctrl_x + t * t * target_x
+                y = (1 - t) * (1 - t) * start_y + 2 * (1 - t) * t * ctrl_y + t * t * target_y
+                await page.mouse.move(x, y)
+                await page.wait_for_timeout(random.randint(8, 28))
+            return True
+        except Exception:
+            return False
+
+    async def human_type(self, page: Any, selector: str, text: str) -> bool:
+        try:
+            locator = page.locator(selector).first
+            if await locator.count() == 0 or not await locator.is_visible():
+                return False
+            await self.human_move_to(page, selector)
+            await locator.click()
+            await page.wait_for_timeout(random.randint(80, 220))
+            await locator.fill("")
+
+            for idx, ch in enumerate(text):
+                if await self._maybe_typo(page, ch):
+                    await page.wait_for_timeout(random.randint(60, 180))
+                await page.keyboard.type(ch)
+                await page.wait_for_timeout(random.randint(30, 200))
+                if random.random() < 0.12:
+                    await page.wait_for_timeout(random.randint(250, 750))
+                if idx > 0 and idx == len(text) // 2 and random.random() < 0.35:
+                    await page.wait_for_timeout(random.randint(400, 900))
+                if random.random() < 0.18:
+                    await self.random_scroll(page)
+            return True
+        except Exception:
+            return False
+
+    async def random_scroll(self, page: Any) -> None:
+        try:
+            for _ in range(random.randint(1, 3)):
+                distance = random.randint(120, 520)
+                direction = -1 if random.random() < 0.28 else 1
+                await page.mouse.wheel(0, distance * direction)
+                await page.wait_for_timeout(random.randint(200, 600))
+        except Exception:
+            pass
+
+    async def _maybe_typo(self, page: Any, intended_char: str) -> bool:
+        if len(intended_char) != 1:
+            return False
+        if intended_char.isspace():
+            return False
+        if random.random() > random.uniform(0.05, 0.10):
+            return False
+
+        alphabet = "abcdefghijklmnopqrstuvwxyz"
+        wrong_char = random.choice(alphabet)
+        if wrong_char == intended_char.lower():
+            wrong_char = random.choice("zxqjkv")
+
+        try:
+            await page.keyboard.type(wrong_char)
+            await page.wait_for_timeout(random.randint(120, 320))
+            await page.keyboard.press("Backspace")
+            await page.wait_for_timeout(random.randint(80, 220))
+            return True
+        except Exception:
+            return False
+
+    async def _resolve_visible_selector(self, page: Any, selectors: list[str]) -> str | None:
+        for selector in selectors:
+            try:
+                locator = page.locator(selector).first
+                if await locator.count() > 0 and await locator.is_visible():
+                    return selector
+            except Exception:
+                continue
+        return None
+
+    async def _extract_runtime_sitekey(self, page: Any) -> str | None:
+        try:
+            sitekey = await page.evaluate(
+                """
+                () => {
+                    try {
+                        const withAttr = document.querySelector('[data-sitekey]');
+                        if (withAttr) {
+                            const key = withAttr.getAttribute('data-sitekey');
+                            if (key) return key;
+                        }
+
+                        if (window.__grecaptcha_instances && window.__grecaptcha_instances[0]) {
+                            const inst = window.__grecaptcha_instances[0];
+                            if (inst.sitekey) return inst.sitekey;
+                        }
+
+                        const cfg = window.___grecaptcha_cfg;
+                        if (cfg && cfg.clients) {
+                            for (const client of Object.values(cfg.clients)) {
+                                if (!client || typeof client !== 'object') continue;
+                                const stack = [client];
+                                while (stack.length) {
+                                    const obj = stack.pop();
+                                    if (!obj || typeof obj !== 'object') continue;
+                                    if (obj.sitekey && typeof obj.sitekey === 'string') {
+                                        return obj.sitekey;
+                                    }
+                                    for (const value of Object.values(obj)) {
+                                        if (value && typeof value === 'object') {
+                                            stack.push(value);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e) {
+                        return null;
+                    }
+                    return null;
+                }
+                """
+            )
+            return sitekey if isinstance(sitekey, str) and sitekey.strip() else None
+        except Exception:
+            return None
+
+    async def _fill_fields_human_like(
+        self,
+        page: Any,
+        logger: Any,
+        fields: list[dict[str, Any]],
+        allow_partial_submit: bool = False,
+    ) -> tuple[set[str], set[str]]:
+        ordered_fields = list(fields)
+        random.shuffle(ordered_fields)
+
+        intentionally_skipped: set[str] = set()
+        if allow_partial_submit and len(ordered_fields) >= 3 and random.random() < 0.28:
+            candidates = [f["name"] for f in ordered_fields if f.get("required", True)]
+            if candidates:
+                intentionally_skipped.add(random.choice(candidates))
+                logger.info("PARTIAL_FILL_MODE_ENABLED", skipped_fields=list(intentionally_skipped))
+
+        filled: set[str] = set()
+        tab_navigation_mode = random.random() < 0.45
+        logger.info("FIELD_FILL_ORDER", order=[f["name"] for f in ordered_fields], tab_mode=tab_navigation_mode)
+
+        for idx, field in enumerate(ordered_fields):
+            field_name = field["name"]
+            value = str(field.get("value") or "")
+            if not value:
+                continue
+            if field_name in intentionally_skipped:
+                continue
+
+            selector = await self._resolve_visible_selector(page, field["selectors"])
+            if not selector:
+                logger.warning("FIELD_SELECTOR_NOT_FOUND", field=field_name)
+                continue
+
+            if tab_navigation_mode and idx > 0:
+                tab_presses = random.randint(1, 2)
+                for _ in range(tab_presses):
+                    await page.keyboard.press("Tab")
+                    await self.random_delay(page, 120, 520)
+
+            typed = await self.human_type(page, selector, value)
+            if typed:
+                filled.add(field_name)
+                logger.info("FIELD_FILLED_HUMAN", field=field_name, selector=selector)
+                await self.random_delay(page, 500, 1600)
+                if random.random() < 0.35:
+                    await self.random_scroll(page)
+
+        # Simulate quick proofreading adjustment.
+        if filled:
+            await self.random_delay(page, 1000, 3000)
+            revisit = random.choice(list(filled))
+            revisit_field = next((f for f in fields if f["name"] == revisit), None)
+            if revisit_field:
+                selector = await self._resolve_visible_selector(page, revisit_field["selectors"])
+                if selector:
+                    try:
+                        locator = page.locator(selector).first
+                        await self.human_move_to(page, selector)
+                        await locator.click()
+                        await page.wait_for_timeout(random.randint(120, 350))
+                        await page.keyboard.press("End")
+                        await page.wait_for_timeout(random.randint(80, 180))
+                        await page.keyboard.type("x")
+                        await page.wait_for_timeout(random.randint(120, 260))
+                        await page.keyboard.press("Backspace")
+                        logger.info("FIELD_RECHECK_SIMULATED", field=revisit)
+                    except Exception as recheck_exc:
+                        logger.warning("FIELD_RECHECK_FAILED", field=revisit, error=str(recheck_exc))
+
+        return filled, intentionally_skipped
+
+    async def _detect_missing_required_fields(self, page: Any, field_map: dict[str, dict[str, Any]]) -> list[str]:
+        missing: set[str] = set()
+        text = ""
+        try:
+            text = (await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")).lower()
+        except Exception:
+            text = ""
+
+        if "nazwisk" in text and ("wymag" in text or "required" in text):
+            missing.add("last_name")
+        if "imi" in text and ("wymag" in text or "required" in text):
+            missing.add("first_name")
+        if "e-mail" in text and ("wymag" in text or "required" in text):
+            missing.add("email")
+
+        for field_name, field in field_map.items():
+            selector = await self._resolve_visible_selector(page, field["selectors"])
+            if not selector:
+                continue
+            try:
+                value_len = await page.locator(selector).first.evaluate(
+                    "el => (el && typeof el.value === 'string') ? el.value.trim().length : 0"
+                )
+                if value_len == 0:
+                    missing.add(field_name)
+            except Exception:
+                continue
+
+        return list(missing)
+
+    async def _click_submit_once(self, page: Any, logger: Any, submit_selectors: list[str]) -> tuple[bool, str | None]:
+        for selector in submit_selectors:
+            try:
+                submit_btn = page.locator(selector).first
+                if await submit_btn.count() > 0 and await submit_btn.is_visible():
+                    await submit_btn.scroll_into_view_if_needed()
+                    await self.human_move_to(page, selector)
+                    await self.random_delay(page, 2000, 4000)
+                    before_submit_url = page.url
+                    try:
+                        async with page.expect_response(
+                            lambda response: (
+                                "/portal-api/v1/send-application" in response.url.lower()
+                            ),
+                            timeout=10000,
+                        ) as response_info:
+                            await submit_btn.click()
+                        response = await response_info.value
+                        logger.info("SUBMIT_RESPONSE", status=response.status, url=response.url)
+                        try:
+                            response_body = await response.text()
+                            logger.info("SUBMIT_RESPONSE_BODY", body=response_body[:1000])
+                        except Exception as body_exc:
+                            logger.warning("SUBMIT_RESPONSE_BODY_READ_FAILED", error=str(body_exc))
+                    except Exception as response_exc:
+                        logger.warning("SUBMIT_RESPONSE_CAPTURE_FAILED", error=str(response_exc))
+                        await submit_btn.click()
+                    logger.info("CLICKED_SUBMIT_BUTTON", selector=selector)
+                    await self.random_delay(page, 900, 1900)
+                    return True, before_submit_url
+            except Exception as submit_exc:
+                logger.warning("SUBMIT_SELECTOR_FAILED", selector=selector, error=str(submit_exc))
+
+        try:
+            before_submit_url = page.url
+            result = await page.evaluate(
+                """
+                () => {
+                    const btn = document.querySelector('button[type="submit"], button');
+                    if (!btn) {
+                        return false;
+                    }
+                    btn.click();
+                    return true;
+                }
+                """
+            )
+            if result:
+                logger.info("CLICKED_SUBMIT_BUTTON_VIA_JAVASCRIPT")
+                try:
+                    response = await page.wait_for_response(
+                        lambda r: (
+                            "/portal-api/v1/send-application" in r.url.lower()
+                        ),
+                        timeout=10000,
+                    )
+                    logger.info("SUBMIT_RESPONSE", status=response.status, url=response.url)
+                    try:
+                        response_body = await response.text()
+                        logger.info("SUBMIT_RESPONSE_BODY", body=response_body[:1000])
+                    except Exception as body_exc:
+                        logger.warning("SUBMIT_RESPONSE_BODY_READ_FAILED", error=str(body_exc))
+                except Exception as response_exc:
+                    logger.warning("SUBMIT_RESPONSE_CAPTURE_FAILED", error=str(response_exc))
+                await self.random_delay(page, 900, 1900)
+                return True, before_submit_url
+        except Exception as js_exc:
+            logger.warning("JS_SUBMIT_FAILED", error=str(js_exc))
+
+        return False, None
+
+    async def _submit_with_possible_retry(
+        self,
+        page: Any,
+        logger: Any,
+        submit_selectors: list[str],
+        field_map: dict[str, dict[str, Any]],
+        intentionally_skipped: set[str],
+    ) -> tuple[bool, str | None]:
+        clicked, before_submit_url = await self._click_submit_once(page, logger, submit_selectors)
+        if not clicked:
+            return False, None
+
+        await self.random_delay(page, 1200, 2600)
+
+        if intentionally_skipped:
+            missing_fields = await self._detect_missing_required_fields(page, field_map)
+            if not missing_fields:
+                missing_fields = list(intentionally_skipped)
+            missing_fields = [name for name in missing_fields if name in field_map]
+
+            if missing_fields:
+                logger.info("SUBMIT_RETRY_AFTER_VALIDATION", missing_fields=missing_fields)
+                missing_payload = [field_map[name] for name in missing_fields]
+                await self._fill_fields_human_like(page, logger, missing_payload, allow_partial_submit=False)
+                await self.random_delay(page, 1000, 2600)
+                clicked, before_submit_url = await self._click_submit_once(page, logger, submit_selectors)
+
+        return clicked, before_submit_url
     
     async def apply(
         self,
@@ -266,6 +717,8 @@ class GoWorkSiteService(BaseSiteService):
         user_data: dict[str, Any],
         logger: Any,
         exc_text: Any,
+        captcha_service: Any,
+        stop_on_captcha: bool,
     ) -> dict[str, Any] | None:
         
         # ========== ВРЕМЕННОЕ РЕШЕНИЕ - ПРЯМОЙ ПУТЬ К CV ==========
@@ -314,7 +767,8 @@ class GoWorkSiteService(BaseSiteService):
             logger.info("STARTING_APPLY_FOR_JOB", url=url)
             
             await page.wait_for_load_state("domcontentloaded", timeout=15000)
-            await page.wait_for_timeout(3000)
+            await self.random_delay(page)
+            await self.random_scroll(page)
             
             await self._debug_page_structure(page, logger)
             
@@ -335,6 +789,10 @@ class GoWorkSiteService(BaseSiteService):
                             "requires_manual": True
                         }
             
+            if str(os.getenv("GOWORK_DEBUG", "")).strip().lower() == "true":
+                logger.info("GOWORK_DEBUG_PAUSE_BEFORE_APPLY")
+                input("Debug mode: Press Enter to continue after manual inspection...")
+
             # Click apply button
             apply_clicked = False
             
@@ -343,7 +801,8 @@ class GoWorkSiteService(BaseSiteService):
                 if await apply_btn.count() > 0:
                     logger.info("FOUND_BUTTON_BY_TESTID")
                     await apply_btn.scroll_into_view_if_needed()
-                    await page.wait_for_timeout(500)
+                    await self.human_move_to(page, "button[data-testid='first-application-button']")
+                    await self.random_delay(page)
                     await apply_btn.click()
                     apply_clicked = True
                     logger.info("CLICKED_BUTTON_BY_TESTID")
@@ -356,7 +815,8 @@ class GoWorkSiteService(BaseSiteService):
                     if await apply_btn.count() > 0:
                         logger.info("FOUND_BUTTON_BY_CLASS")
                         await apply_btn.scroll_into_view_if_needed()
-                        await page.wait_for_timeout(500)
+                        await self.human_move_to(page, "button.g-button.primary:has-text('Aplikuj')")
+                        await self.random_delay(page)
                         await apply_btn.click()
                         apply_clicked = True
                         logger.info("CLICKED_BUTTON_BY_CLASS")
@@ -366,9 +826,16 @@ class GoWorkSiteService(BaseSiteService):
             if not apply_clicked:
                 logger.error("COULD_NOT_FIND_APPLY_BUTTON", url=url)
                 return {"status": "failed", "error": "apply_button_not_found", "captcha_encountered": False}
-            
+
             logger.info("APPLY_BUTTON_CLICKED, WAITING FOR MODAL")
-            await page.wait_for_timeout(3000)
+            await self.random_delay(page)
+            await self.random_scroll(page)
+
+            # ========== ANTI-CAPTCHA INITIALIZATION ==========
+            captcha_token: str | None = None
+            sitekey: str = "6LeQ42QUAAAAAK9E42JKNitYh_obxJt6V1ehL8j6"
+            detected_action: str = "form"
+            logger.info("ANTICAPTCHA_INITIALIZATION_STARTED", sitekey=sitekey)
             
             # Look for "Apply without account" button
             try:
@@ -381,15 +848,18 @@ class GoWorkSiteService(BaseSiteService):
                 for selector in no_account_selectors:
                     no_account = page.locator(selector).first
                     if await no_account.count() > 0 and await no_account.is_visible():
+                        await self.human_move_to(page, selector)
+                        await self.random_delay(page)
                         await no_account.click()
                         logger.info("CLICKED_NO_ACCOUNT_BUTTON", selector=selector)
-                        await page.wait_for_timeout(2000)
+                        await self.random_delay(page)
                         break
             except Exception as e:
                 logger.info("NO_ACCOUNT_BUTTON_NOT_FOUND", error=str(e))
             
             # Wait for form to appear
-            await page.wait_for_timeout(2000)
+            await self.random_delay(page)
+            await self.random_scroll(page)
             
             # Log all input fields for debugging
             try:
@@ -409,72 +879,59 @@ class GoWorkSiteService(BaseSiteService):
             except Exception as e:
                 logger.warning("INPUT_LOGGING_FAILED", error=str(e))
             
-            # Fill form fields
-            # Name field
-            name_filled = False
-            name_selectors = [
-                "input[placeholder='Name']",
-                "input[name*='name' i]",
-                "input[name*='first' i]",
-                "input[id*='name' i]",
-                "input[placeholder*='imię' i]",
-                "input[placeholder*='imie' i]",
+            field_definitions: list[dict[str, Any]] = [
+                {
+                    "name": "first_name",
+                    "value": first_name,
+                    "required": True,
+                    "selectors": [
+                        "input[placeholder='Name']",
+                        "input[name*='name' i]",
+                        "input[name*='first' i]",
+                        "input[id*='name' i]",
+                        "input[placeholder*='imię' i]",
+                        "input[placeholder*='imie' i]",
+                    ],
+                },
+                {
+                    "name": "last_name",
+                    "value": last_name,
+                    "required": True,
+                    "selectors": [
+                        "input[placeholder='Last name']",
+                        "input[name*='last' i]",
+                        "input[name*='surname' i]",
+                        "input[id*='last' i]",
+                        "input[placeholder*='nazwisko' i]",
+                    ],
+                },
+                {
+                    "name": "email",
+                    "value": email,
+                    "required": True,
+                    "selectors": [
+                        "input[placeholder='E-mail']",
+                        "input[type='email']",
+                        "input[name*='email' i]",
+                        "input[id*='email' i]",
+                    ],
+                },
             ]
-            for selector in name_selectors:
-                try:
-                    name_input = page.locator(selector).first
-                    if await name_input.count() > 0 and await name_input.is_visible():
-                        await name_input.fill(first_name)
-                        name_filled = True
-                        logger.info("FILLED_NAME", selector=selector, value=first_name)
-                        break
-                except Exception:
-                    continue
-            if not name_filled:
-                logger.warning("NAME_FIELD_NOT_FOUND")
-            
-            # Last name field
-            last_filled = False
-            last_selectors = [
-                "input[placeholder='Last name']",
-                "input[name*='last' i]",
-                "input[name*='surname' i]",
-                "input[id*='last' i]",
-                "input[placeholder*='nazwisko' i]",
-            ]
-            for selector in last_selectors:
-                try:
-                    last_input = page.locator(selector).first
-                    if await last_input.count() > 0 and await last_input.is_visible():
-                        await last_input.fill(last_name)
-                        last_filled = True
-                        logger.info("FILLED_LAST_NAME", selector=selector, value=last_name)
-                        break
-                except Exception:
-                    continue
-            if not last_filled:
-                logger.warning("LAST_NAME_FIELD_NOT_FOUND")
-            
-            # Email field
-            email_filled = False
-            email_selectors = [
-                "input[placeholder='E-mail']",
-                "input[type='email']",
-                "input[name*='email' i]",
-                "input[id*='email' i]",
-            ]
-            for selector in email_selectors:
-                try:
-                    email_input = page.locator(selector).first
-                    if await email_input.count() > 0 and await email_input.is_visible():
-                        await email_input.fill(email)
-                        email_filled = True
-                        logger.info("FILLED_EMAIL", selector=selector, value=email)
-                        break
-                except Exception:
-                    continue
-            if not email_filled:
-                logger.warning("EMAIL_FIELD_NOT_FOUND")
+
+            field_map = {item["name"]: item for item in field_definitions}
+            filled_fields, intentionally_skipped = await self._fill_fields_human_like(
+                page,
+                logger,
+                field_definitions,
+                allow_partial_submit=True,
+            )
+            missing_after_fill = [name for name in field_map if name not in filled_fields and name not in intentionally_skipped]
+            if missing_after_fill:
+                logger.warning("FIELDS_NOT_FILLED", missing_fields=missing_after_fill)
+
+            cv_id: str | None = None
+            if user_data.get("cv_id"):
+                cv_id = str(user_data.get("cv_id"))
             
             # Resume upload - GoWork specific
             if resume_path:
@@ -523,8 +980,58 @@ class GoWorkSiteService(BaseSiteService):
                             logger.warning("FILE_INPUT_FAILED", error=str(e))
                     
                     if resume_uploaded:
-                        await page.wait_for_timeout(2000)
+                        await self.random_delay(page)
                         logger.info("RESUME_UPLOAD_SUCCESS")
+
+                        # Wait for backend processing and read cvId from page state.
+                        await page.wait_for_timeout(2000)
+                        try:
+                            resolved_cv_id = await page.evaluate(
+                                """
+                                () => {
+                                    const pickValue = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+
+                                    // Common hidden input used by submit payload.
+                                    const input = document.querySelector('input[name="cvId"], input[id="cvId"]');
+                                    if (input && input.value) return pickValue(input.value);
+
+                                    // DOM attributes on uploaded file widgets.
+                                    const withData = document.querySelector('[data-cv-id]');
+                                    if (withData) {
+                                        const attr = withData.getAttribute('data-cv-id');
+                                        if (attr) return pickValue(attr);
+                                    }
+
+                                    // Local storage candidates.
+                                    const lsKeys = ['uploaded_cv', 'cv', 'cvId', 'candidate_cv'];
+                                    for (const key of lsKeys) {
+                                        const raw = localStorage.getItem(key);
+                                        if (!raw) continue;
+                                        if (raw.length < 120 && raw.includes('-')) {
+                                            const direct = pickValue(raw);
+                                            if (direct) return direct;
+                                        }
+                                        try {
+                                            const parsed = JSON.parse(raw);
+                                            if (parsed && typeof parsed === 'object') {
+                                                if (parsed.id) return pickValue(parsed.id);
+                                                if (parsed.cvId) return pickValue(parsed.cvId);
+                                            }
+                                        } catch {}
+                                    }
+
+                                    return null;
+                                }
+                                """
+                            )
+                            if isinstance(resolved_cv_id, str) and resolved_cv_id:
+                                cv_id = resolved_cv_id
+                                user_data["cv_id"] = resolved_cv_id
+                                logger.info("CV_ID_FOUND", cv_id=resolved_cv_id)
+                            else:
+                                logger.warning("CV_ID_NOT_FOUND")
+                        except Exception as cv_exc:
+                            logger.warning("CV_ID_EXTRACT_FAILED", error=str(cv_exc))
                     else:
                         logger.warning("RESUME_UPLOAD_FAILED_ALL_METHODS")
                 else:
@@ -569,9 +1076,10 @@ class GoWorkSiteService(BaseSiteService):
                                 continue
                             
                             if await checkbox.count() > 0 and await checkbox.is_visible():
+                                await self.random_delay(page)
                                 await checkbox.check()
                                 logger.info("CHECKED_CHECKBOX", text=cb_info.get('parentText', '')[:50])
-                                await page.wait_for_timeout(300)
+                                await self.random_delay(page, 400, 1000)
                         except Exception as e:
                             logger.warning("CHECKBOX_CHECK_FAILED", error=str(e))
                 
@@ -583,9 +1091,10 @@ class GoWorkSiteService(BaseSiteService):
                         if await terms_checkbox.count() > 0:
                             is_checked = await terms_checkbox.is_checked()
                             if not is_checked:
+                                await self.random_delay(page)
                                 await terms_checkbox.check()
                                 logger.info("CHECKED_TERMS_CHECKBOX_BY_TEXT")
-                                await page.wait_for_timeout(300)
+                                await self.random_delay(page, 400, 1000)
                 except Exception as e:
                     logger.warning("TERMS_CHECKBOX_NOT_FOUND", error=str(e))
                 
@@ -596,17 +1105,146 @@ class GoWorkSiteService(BaseSiteService):
                         if await consent_checkbox.count() > 0:
                             is_checked = await consent_checkbox.is_checked()
                             if not is_checked:
+                                await self.random_delay(page)
                                 await consent_checkbox.check()
                                 logger.info("CHECKED_CONSENT_CHECKBOX_BY_TEXT")
-                                await page.wait_for_timeout(300)
+                                await self.random_delay(page, 400, 1000)
                 except Exception as e:
                     logger.warning("CONSENT_CHECKBOX_NOT_FOUND", error=str(e))
                 
             except Exception as e:
                 logger.warning("CHECKBOX_HANDLING_FAILED", error=str(e))
+
+            # ========== ANTI-CAPTCHA SOLVING BEFORE SUBMIT ==========
+            # Detect reCAPTCHA action from page scripts
+            try:
+                detected_action = await page.evaluate(
+                    """
+                    () => {
+                        if (window.__grecaptcha_cfg && window.__grecaptcha_cfg.clients) {
+                            const clients = Object.values(window.__grecaptcha_cfg.clients);
+                            for (const client of clients) {
+                                if (client && client.callback) {
+                                    if (client.context && client.context.action) {
+                                        return client.context.action;
+                                    }
+                                }
+                            }
+                        }
+                        return 'form';
+                    }
+                    """
+                )
+                logger.info("DETECTED_RECAPTCHA_ACTION", action=detected_action)
+            except Exception as action_detect_exc:
+                logger.warning("ACTION_DETECTION_FAILED", error=str(action_detect_exc))
+                detected_action = "form"
+
+            # Try to solve reCAPTCHA with different score priorities
+            for min_score in [0.9, 0.7, 0.5]:
+                try:
+                    logger.info("ANTICAPTCHA_CALLING_WITH_SCORE", min_score=min_score, action="form", detected_action=detected_action)
+                    captcha_token = await self._solve_recaptcha_via_anticaptcha(
+                        sitekey=sitekey,
+                        pageurl=page.url,
+                        logger=logger,
+                        action="form",
+                        min_score=min_score,
+                    )
+                    if captcha_token:
+                        logger.info("CAPTCHA_SOLVED_WITH_SCORE", min_score=min_score, token_length=len(captcha_token))
+                        break
+                    else:
+                        logger.warning("CAPTCHA_NOT_SOLVED_AT_SCORE", min_score=min_score)
+                except Exception as score_exc:
+                    logger.error("CAPTCHA_ATTEMPT_FAILED", min_score=min_score, error=str(score_exc))
+
+            if not captcha_token:
+                logger.warning("NO_CAPTCHA_TOKEN_RECEIVED", reason="All Anti-Captcha attempts failed")
+            else:
+                logger.info("CAPTCHA_TOKEN_READY_FOR_INJECTION", token_length=len(captcha_token))
+           
+                delay = random.randint(2000, 5000)
+                logger.info("RECAPTCHA_PATCH_DELAY", delay_ms=delay)
+                await page.wait_for_timeout(delay)
+
+ 
+                await page.evaluate(f"""
+                    (function() {{
+                        if (window.__recaptcha_patched) return;
+                        window.__recaptcha_patched = true;
+                        window.__captcha_token = "{captcha_token}";
+                        
+                        if (typeof grecaptcha !== 'undefined') {{
+                            grecaptcha.execute = function(sitekey, options) {{
+                                console.log('Intercepted execute, returning token');
+                                return Promise.resolve(window.__captcha_token);
+                            }};
+                        }}
+                        
+                        if (typeof grecaptcha !== 'undefined' && grecaptcha.enterprise) {{
+                            grecaptcha.enterprise.execute = function(sitekey, options) {{
+                                return Promise.resolve(window.__captcha_token);
+                            }};
+                        }}
+                        
+                        const textarea = document.getElementById('g-recaptcha-response');
+                        if (textarea) {{
+                            textarea.value = window.__captcha_token;
+                            textarea.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                        }}
+                    }})();
+                """)
+                
+                # Принудительный вызов execute
+                await page.evaluate(f"""
+                    (async function() {{
+                        if (typeof grecaptcha !== 'undefined') {{
+                            try {{
+                                await grecaptcha.execute('{sitekey}', {{ action: 'form' }});
+                                console.log('Manual execute completed');
+                            }} catch(e) {{
+                                console.log('Manual execute failed:', e);
+                            }}
+                        }}
+                    }})();
+                """)
+                logger.info("RECAPTCHA_INTERCEPTED_AND_EXECUTED")
+            # Set up route interceptor to inject token into AJAX request
+            request_count = {"count": 0}
             
-            # Submit form
-            submit_clicked = False
+            async def modify_application_request(route):
+                request = route.request
+                if "/send-application" in request.url and request.method == "POST":
+                    post_data = request.post_data
+                    if post_data:
+                        import json
+                        try:
+                            data = json.loads(post_data)
+                            
+                            # Inject pre-generated captcha token
+                            if captcha_token:
+                                data["gRecaptchaResponse"] = captcha_token
+                                logger.info("CAPTCHA_TOKEN_INJECTED", token_length=len(captcha_token))
+                            else:
+                                logger.warning("CAPTCHA_TOKEN_NOT_AVAILABLE_FOR_INJECTION")
+                            
+                            # Add cvId if available
+                            if user_data.get("cv_id") and not data.get("cvId"):
+                                data["cvId"] = user_data["cv_id"]
+                                logger.info("ADDED_CV_ID_TO_REQUEST", cv_id=user_data["cv_id"])
+                            
+                            # Update post_data with modified payload
+                            new_post_data = json.dumps(data)
+                            logger.info("REQUEST_PAYLOAD_MODIFIED", payload_keys=list(data.keys()))
+                            await route.continue_(post_data=new_post_data)
+                            return
+                            
+                        except Exception as e:
+                            logger.error("REQUEST_MODIFICATION_FAILED", error=str(e))
+                
+                await route.continue_()
+            
             submit_selectors = [
                 "button[type='submit']",
                 "button:has-text('Aplikuj')",
@@ -614,59 +1252,150 @@ class GoWorkSiteService(BaseSiteService):
                 "button.g-button.primary",
                 "form button",
             ]
-            
-            for selector in submit_selectors:
+            semi_auto_mode = str(os.getenv("SEMI_AUTO_MODE", "false")).strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+            logger.info("SEMI_AUTO_MODE_STATUS", enabled=semi_auto_mode)
+
+            if semi_auto_mode:
+                logger.info("SEMI_AUTO_MODE_ENABLED", step="awaiting_manual_submit")
+                logger.info("SEMI_AUTO_MODE: Please manually click 'Aplikuj' button")
+                before_submit_url = page.url
                 try:
-                    submit_btn = page.locator(selector).first
-                    if await submit_btn.count() > 0 and await submit_btn.is_visible():
-                        await submit_btn.scroll_into_view_if_needed()
-                        await page.wait_for_timeout(500)
-                        await submit_btn.click()
-                        submit_clicked = True
-                        logger.info("CLICKED_SUBMIT_BUTTON", selector=selector)
-                        await page.wait_for_timeout(5000)
-                        break
-                except Exception as e:
-                    logger.warning("SUBMIT_SELECTOR_FAILED", selector=selector, error=str(e))
+                    input("SEMI_AUTO_MODE: Please manually click 'Aplikuj' button, then press Enter to continue...")
+                    logger.info("SEMI_AUTO_MODE_CONTINUE_RECEIVED")
+                except Exception as semi_auto_exc:
+                    logger.warning("SEMI_AUTO_MODE_INPUT_FAILED", error=str(semi_auto_exc))
+                submit_clicked = True
+            else:
+                logger.info("SEMI_AUTO_MODE_DISABLED", step="auto_submit")
+                submit_clicked, before_submit_url = await self._submit_with_possible_retry(
+                    page,
+                    logger,
+                    submit_selectors,
+                    field_map,
+                    intentionally_skipped,
+                )
+
+            if not submit_clicked or not before_submit_url:
+                return {"status": "failed", "error": "submit_not_clicked", "captcha_encountered": False}
             
-            if not submit_clicked:
-                try:
-                    result = await page.evaluate("""
-                        () => {
-                            const btn = document.querySelector('button[type="submit"], button:has-text("Aplikuj")');
-                            if (btn) {
-                                btn.click();
-                                return true;
-                            }
-                            return false;
-                        }
-                    """)
-                    if result:
-                        submit_clicked = True
-                        logger.info("CLICKED_SUBMIT_BUTTON_VIA_JAVASCRIPT")
-                        await page.wait_for_timeout(5000)
-                except Exception as e:
-                    logger.warning("JS_SUBMIT_FAILED", error=str(e))
-            
-            # Check for success
-            await page.wait_for_timeout(3000)
-            body = await page.content()
-            body_lower = body.lower()
-            
-            success_keywords = ["dziekujemy", "dziękujemy", "aplikacja", "wysłano", "wyslano", "thank you", "success"]
-            
-            for keyword in success_keywords:
-                if keyword in body_lower:
-                    logger.info("SUCCESS_CONFIRMED_BY_TEXT", keyword=keyword)
-                    return {"status": "sent", "error": None, "captcha_encountered": False}
-            
+            # Wait longer because GoWork sometimes processes submit asynchronously.
+            await page.wait_for_timeout(15000)
             current_url = page.url
-            if current_url != url:
-                logger.info("SUCCESS_CONFIRMED_BY_URL", new_url=current_url)
+            before_parts = urlparse(before_submit_url)
+            current_parts = urlparse(current_url)
+
+            # Redirect or query/fragment change after submit can indicate completion.
+            if current_url != before_submit_url:
+                logger.info("SUCCESS_CONFIRMED_BY_URL_CHANGE", before=before_submit_url, after=current_url)
                 return {"status": "sent", "error": None, "captcha_encountered": False}
-            
-            logger.info("APPLICATION_SENT, ASSUMING_SUCCESS")
-            return {"status": "sent", "error": None, "captcha_encountered": False}
+            if (
+                current_parts.query != before_parts.query
+                or current_parts.fragment != before_parts.fragment
+            ):
+                logger.info(
+                    "SUCCESS_CONFIRMED_BY_URL_PARAMS_CHANGE",
+                    before=before_submit_url,
+                    after=current_url,
+                    before_query=before_parts.query,
+                    after_query=current_parts.query,
+                )
+                return {"status": "sent", "error": None, "captcha_encountered": False}
+
+            # Check success in several known variants.
+            thank_you_selectors = [
+                "div.g-apply-modal-thank-you-page",
+                "div.g-thank-you-page",
+                "h3:has-text('Dziękujemy')",
+                "div.g-apply-modal-thank-you-page h3:has-text('Dziękujemy')",
+                "div.g-apply-modal-thank-you-page h4:has-text('Twoja aplikacja została przesłana')",
+                "text=Twoja aplikacja została przesłana",
+            ]
+
+            for selector in thank_you_selectors:
+                try:
+                    locator = page.locator(selector).first
+                    if await locator.count() > 0 and await locator.is_visible():
+                        logger.info("SUCCESS_CONFIRMED_BY_MODAL", selector=selector)
+                        return {"status": "sent", "error": None, "captcha_encountered": False}
+                except Exception:
+                    continue
+
+            # Fallback to page text because GoWork may render success without expected container.
+            body_text = ""
+            html_content = ""
+            try:
+                body_text = await page.evaluate("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
+            except Exception:
+                body_text = ""
+            try:
+                html_content = await page.content()
+            except Exception:
+                html_content = ""
+
+            body_text_lower = body_text.lower()
+            success_markers = [
+                "dziękujemy",
+                "dziekujemy",
+                "twoja aplikacja została przesłana",
+                "twoja aplikacja zostala przeslana",
+                "aplikacja została przesłana",
+                "aplikacja zostala przeslana",
+                "potwierdzenie",
+                "success",
+                "sprawdź email",
+                "sprawdz email",
+                "sprawdź e-mail",
+                "sprawdz e-mail",
+            ]
+            if any(marker in body_text_lower for marker in success_markers):
+                logger.info("SUCCESS_CONFIRMED_BY_TEXT_FALLBACK")
+                return {"status": "sent", "error": None, "captcha_encountered": False}
+
+            error_markers = [
+                "błąd",
+                "blad",
+                "nie udało",
+                "nie udalo",
+                "spróbuj ponownie",
+                "sprobuj ponownie",
+                "invalid",
+                "error",
+            ]
+            has_error_marker = any(marker in body_text_lower for marker in error_markers)
+
+            screenshot_path = "gowork_success_modal_missing.png"
+            try:
+                await page.screenshot(path=screenshot_path, full_page=True)
+            except Exception:
+                screenshot_path = "screenshot_failed"
+
+            visible_text_preview = body_text.replace("\n", " ").strip()[:1000]
+            html_preview = " ".join(html_content.split())[:1000]
+
+            logger.warning(
+                "SUCCESS_MODAL_NOT_FOUND",
+                expected_selector="div.g-apply-modal-thank-you-page",
+                current_url=current_url,
+                visible_text_preview=visible_text_preview,
+                html_preview=html_preview,
+                screenshot_path=screenshot_path,
+            )
+
+            if has_error_marker:
+                return {"status": "failed", "error": "submission_rejected", "captcha_encountered": False}
+
+            logger.warning("SUBMITTED_NOT_CONFIRMED", current_url=current_url)
+            return {
+                "status": "sent",
+                "error": None,
+                "captcha_encountered": False,
+                "confirmation": "unconfirmed",
+            }
             
         except Exception as exc:
             logger.error("APPLY_FAILED", error=exc_text(exc), url=url)

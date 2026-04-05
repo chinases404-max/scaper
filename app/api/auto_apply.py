@@ -75,11 +75,13 @@ def normalize_url(url: str) -> str:
     return urlunparse((parsed.scheme, parsed.netloc, clean_path, parsed.params, clean_query, ""))
 
 
-def get_job_hash(title: str | None, company: str | None, location: str | None) -> str:
+def get_job_hash(title: str | None, company: str | None, location: str | None, url: str | None = None) -> str:
     t = (title or "").strip().lower()
     c = (company or "").strip().lower()
     l = (location or "").strip().lower()
-    return hashlib.sha256(f"{t}|{c}|{l}".encode("utf-8")).hexdigest()
+    # When listing metadata is sparse, include URL to avoid collapsing different jobs into one hash.
+    u = normalize_url(url).strip().lower() if url else ""
+    return hashlib.sha256(f"{t}|{c}|{l}|{u}".encode("utf-8")).hexdigest()
 
 
 def _score_priority(classification: str, discovered_at: datetime) -> float:
@@ -259,7 +261,7 @@ async def _collect_with_retries(
 
 def _upsert_job_listing(db: Session, search_query_id: int, raw: dict[str, Any]) -> JobListing:
     normalized = normalize_url(raw["url"])
-    job_hash = get_job_hash(raw.get("title"), raw.get("company"), raw.get("location"))
+    job_hash = get_job_hash(raw.get("title"), raw.get("company"), raw.get("location"), raw.get("url"))
     stmt = select(JobListing).where(JobListing.search_query_id == search_query_id, JobListing.job_hash == job_hash)
     existing = db.execute(stmt).scalars().first()
     if existing:
@@ -348,17 +350,17 @@ async def auto_apply(payload: AutoApplyRequest, db: Session = Depends(get_db)) -
         logger.error("collect_jobs_failed", session_id=session_id, site_name=site.name, error=str(exc))
         raise HTTPException(status_code=502, detail=f"Job scraping failed: {exc}") from exc
 
-    # if site.name == "gowork" and raw_jobs:
-    #     original_count = len(raw_jobs)
-    #     raw_jobs = _filter_gowork_jobs(raw_jobs, payload.filters.model_dump())
-    #     if len(raw_jobs) != original_count:
-    #         logger.info(
-    #             "gowork_jobs_filtered_by_request",
-    #             before=original_count,
-    #             after=len(raw_jobs),
-    #             location=payload.filters.location,
-    #             profession=payload.filters.profession,
-    #         )
+    if site.name == "gowork" and raw_jobs:
+        original_count = len(raw_jobs)
+        raw_jobs = _filter_gowork_jobs(raw_jobs, payload.filters.model_dump())
+        if len(raw_jobs) != original_count:
+            logger.info(
+                "gowork_jobs_filtered_by_request",
+                before=original_count,
+                after=len(raw_jobs),
+                location=payload.filters.location,
+                profession=payload.filters.profession,
+            )
 
     if raw_jobs:
         before_dedupe = len(raw_jobs)
@@ -461,6 +463,13 @@ async def auto_apply(payload: AutoApplyRequest, db: Session = Depends(get_db)) -
                     await asyncio.sleep(60)
                     continue
                 try:
+                    logger.info(
+                        "ABOUT_TO_APPLY",
+                        url=job.url,
+                        job_index=attempted + 1,
+                        total_jobs=len(jobs),
+                        retry=retry + 1,
+                    )
                     apply_result = await scraper_service.apply_to_job(
                         url=job.url,
                         template=template.template_json,

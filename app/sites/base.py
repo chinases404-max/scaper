@@ -33,6 +33,8 @@ class SiteService(Protocol):
         user_data: dict[str, Any],
         logger: Any,
         exc_text: Any,
+        captcha_service: Any,
+        stop_on_captcha: bool,
     ) -> dict[str, Any] | None: ...
 
 
@@ -70,5 +72,7 @@ class BaseSiteService:
         user_data: dict[str, Any],
         logger: Any,
         exc_text: Any,
+        captcha_service: Any,
+        stop_on_captcha: bool,
     ) -> dict[str, Any] | None:
         return None

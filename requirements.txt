@@ -18,3 +18,5 @@ tldextract==5.1.0
 pytest==8.3.3
 pytest-asyncio==0.24.0
 pytest-cov==5.0.0
+2captcha-python==1.2.1
+playwright-recaptcha
